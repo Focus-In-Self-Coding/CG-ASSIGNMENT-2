@@ -35,6 +35,14 @@ class Camera:
         self.right = glm.normalize(glm.cross(self.front, self.world_up))
         self.up = glm.normalize(glm.cross(self.right, self.front))
 
+    def look_at(self, position, target=(0.0, 0.4, -0.5)):
+        """Place the camera at `position` and orient it towards `target`."""
+        self.position = glm.vec3(*position)
+        direction = glm.normalize(glm.vec3(*target) - self.position)
+        self.pitch = max(-89.0, min(89.0, math.degrees(math.asin(float(direction.y)))))
+        self.yaw = math.degrees(math.atan2(float(direction.z), float(direction.x)))
+        self._update_vectors()
+
     def on_mouse_move(self, _window, x, y):
         if self._first_mouse:
             self._last_x, self._last_y = x, y
