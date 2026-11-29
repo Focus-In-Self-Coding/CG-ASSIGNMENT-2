@@ -27,6 +27,7 @@ class DatasetExporter:
         self.labels_dir = self.root / "labels"
         self.metadata_dir = self.root / "metadata"
         self.coco_path = self.root / "annotations_coco.json"
+        self.classes_path = self.root / "classes.txt"
         for directory in (
             self.images_dir,
             self.depth_dir,
@@ -65,6 +66,7 @@ class DatasetExporter:
         rgb = np.asarray(sample["rgb"], dtype=np.uint8)
         depth = np.asarray(sample["depth_meters"], dtype=np.float32)
         seg = np.asarray(sample["segmentation"], dtype=np.uint8)
+        unoccluded_map = sample.get("unoccluded_pixels", {})
         height, width = rgb.shape[:2]
         if depth.shape != (height, width) or seg.shape[:2] != (height, width):
             raise ValueError("RGB, depth and segmentation dimensions must match")
@@ -114,6 +116,11 @@ class DatasetExporter:
             bbox = bbox_from_mask(mask)
             visible = bbox is not None
             pixel_count = int(np.count_nonzero(mask))
+            unoccluded_count = int(unoccluded_map.get(int(obj.instance_id), pixel_count))
+            if unoccluded_count > 0:
+                occlusion_ratio = round(max(0.0, min(1.0, 1.0 - (pixel_count / unoccluded_count))), 4)
+            else:
+                occlusion_ratio = 0.0
 
             if visible:
                 mask_name = f"{sample_id}_{obj.instance_id:06d}.png"
@@ -147,16 +154,25 @@ class DatasetExporter:
 
             annotation_records.append({
                 "name": obj.name,
+                "category_name": cat_name,
                 "instance_id": obj.instance_id,
                 "class_id": obj.class_id,
                 "visible": visible,
+                "is_occluded": bool(visible and occlusion_ratio > 0.01),
+                "occlusion_ratio": occlusion_ratio,
                 "pixel_count": pixel_count,
+                "unoccluded_pixel_count": unoccluded_count,
                 "bbox_pixels": bbox,
                 "instance_mask": mask_name,
             })
 
         (self.labels_dir / f"{sample_id}.txt").write_text(
             "\n".join(yolo_lines) + ("\n" if yolo_lines else ""), encoding="utf-8"
+        )
+        sorted_cats = sorted(coco_data["categories"], key=lambda c: c["id"])
+        self.classes_path.write_text(
+            "\n".join(f"{c['id']}: {c['name']}" for c in sorted_cats) + ("\n" if sorted_cats else ""),
+            encoding="utf-8",
         )
         self.coco_path.write_text(json.dumps(coco_data, indent=2), encoding="utf-8")
 
@@ -171,6 +187,11 @@ class DatasetExporter:
             "coco_annotations": "annotations_coco.json",
             "image_width": width,
             "image_height": height,
+            "rendering_config": {
+                "light_position": list(getattr(scene, "light_pos", (3.5, 6.0, 4.0))),
+                "light_color": list(getattr(scene, "light_color", (1.0, 1.0, 1.0))),
+                "background_color": list(getattr(scene, "background_color", (0.055, 0.065, 0.085, 1.0))),
+            },
             "camera": camera.metadata(),
             "objects": scene.metadata(),
             "annotations": annotation_records,

@@ -17,6 +17,7 @@ class Mesh:
             vertices = np.hstack((vertices, uvs))
         self.vertices = np.ascontiguousarray(vertices, dtype=np.float32)
         self.name = name
+        self.min_y = float(self.vertices[:, 1].min())
         self.vao = 0
         self.vbo = 0
 

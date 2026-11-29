@@ -25,6 +25,28 @@ def parse_args():
     return parser.parse_args()
 
 
+def build_hud_lines(scene, batch_size: int, show_hud: bool) -> list[str]:
+    sel = scene.selected_object()
+    if not show_hud:
+        if sel is None:
+            return ["Press [H] to show controls"]
+        return [f"Selected: {sel.name} ({sel.category_name}) | Press [H] for controls"]
+
+    if sel is not None:
+        px, py, pz = sel.position
+        header = f"SELECTED: {sel.name} [class={sel.category_name}, id={sel.instance_id}] pos=({px:.2f}, {py:.2f}, {pz:.2f})"
+    else:
+        header = "SELECTED: None"
+
+    return [
+        header,
+        "Camera : Left-Drag Orbit | Right-Drag Look | Wheel Zoom | WASD/QE Move",
+        "Object : [TAB] Next Obj | [Arrows/PgUp/PgDn] Move | [ [ / ] ] Rotate | [-/=] Scale",
+        f"Scene  : [L] Light | [G] Background | [R] Randomize | [X] Save 1 | [B] Batch ({batch_size})",
+        "UI     : [H] Hide/Show Help | [ESC] Quit",
+    ]
+
+
 def main():
     args = parse_args()
     window = Window(args.width, args.height, "CG Assignment 2 - Synthetic Image Generator")
@@ -32,14 +54,18 @@ def main():
     scene = create_demo_scene()
     renderer = Renderer(args.width, args.height, Path(__file__).parent / "shaders")
     exporter = DatasetExporter(args.output)
-    state = {"capture": False, "randomize": False, "batch": 0}
+    state = {"capture": False, "randomize": False, "batch": 0, "show_hud": True}
 
     def on_key(handle, key, _scancode, action, _mods):
+        if action not in (glfw.PRESS, glfw.REPEAT):
+            return
         if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
             if window.mouse_captured:
                 window.set_mouse_capture(False)
             else:
                 glfw.set_window_should_close(handle, True)
+        elif key == glfw.KEY_H and action == glfw.PRESS:
+            state["show_hud"] = not state["show_hud"]
         elif key == glfw.KEY_X and action == glfw.PRESS:
             state["capture"] = True
         elif key == glfw.KEY_R and action == glfw.PRESS:
@@ -48,25 +74,43 @@ def main():
             state["batch"] = args.batch_size
         elif key == glfw.KEY_ENTER and action == glfw.PRESS:
             window.set_mouse_capture(True)
+        elif key == glfw.KEY_TAB and action == glfw.PRESS:
+            sel = scene.select_next()
+            if sel is not None:
+                print(f"Selected object: {sel.name} (class={sel.category_name}, instance_id={sel.instance_id})")
+        elif key == glfw.KEY_LEFT:
+            scene.move_selected(dx=-0.15)
+        elif key == glfw.KEY_RIGHT:
+            scene.move_selected(dx=0.15)
+        elif key == glfw.KEY_UP:
+            scene.move_selected(dz=-0.15)
+        elif key == glfw.KEY_DOWN:
+            scene.move_selected(dz=0.15)
+        elif key == glfw.KEY_PAGE_UP:
+            scene.move_selected(dy=0.15)
+        elif key == glfw.KEY_PAGE_DOWN:
+            scene.move_selected(dy=-0.15)
+        elif key == glfw.KEY_LEFT_BRACKET:
+            scene.rotate_selected(dy_deg=-15.0)
+        elif key == glfw.KEY_RIGHT_BRACKET:
+            scene.rotate_selected(dy_deg=15.0)
+        elif key == glfw.KEY_MINUS:
+            scene.scale_selected(factor=0.9)
+        elif key == glfw.KEY_EQUAL:
+            scene.scale_selected(factor=1.1)
+        elif key == glfw.KEY_L and action == glfw.PRESS:
+            scene.cycle_lighting()
+            print(f"Lighting updated: pos={scene.light_pos}, color={scene.light_color}")
+        elif key == glfw.KEY_G and action == glfw.PRESS:
+            scene.cycle_background()
+            print("Background & room surface preset updated.")
 
     window.set_key_callback(on_key)
-
-    def on_cursor_move(handle, x, y):
-        if window.mouse_captured:
-            camera.on_mouse_move(handle, x, y)
-        else:
-            camera._first_mouse = True
-
-    window.set_cursor_callback(on_cursor_move)
-
-    print("\n=== Controls ===")
-    print("  WASD / Q,E : Move camera       | ENTER : Capture mouse")
-    print("  R          : Randomize scene   | X     : Export 1 sample")
-    print(f"  B          : Batch export ({args.batch_size} randomized samples)")
-    print("  ESC        : Release mouse / Close window\n")
+    window.set_mouse_button_callback(camera.on_mouse_button)
+    window.set_scroll_callback(camera.on_scroll)
+    window.set_cursor_callback(lambda h, x, y: camera.on_mouse_move(h, x, y, window.mouse_captured))
 
     try:
-        # Non-interactive CLI batch mode if --num-samples > 0
         if args.num_samples > 0:
             for i in range(args.num_samples):
                 scene.randomize(camera=camera)
@@ -76,6 +120,7 @@ def main():
             print(f"Finished generating {args.num_samples} samples in {args.output.resolve()}")
             return
 
+        last_title = ""
         while not window.should_close():
             dt = window.tick()
             camera.process_keyboard(window.handle, dt)
@@ -83,7 +128,7 @@ def main():
             if state["randomize"]:
                 state["randomize"] = False
                 scene.randomize(camera=camera)
-                print("Scene randomized (objects, lighting, textures, camera).")
+                print("Scene randomized (objects, lighting, background, textures, camera).")
 
             if state["capture"]:
                 state["capture"] = False
@@ -104,7 +149,21 @@ def main():
                     print(f"  [{i + 1}/{total}] Saved sample {sample_id}")
                 print(f"Batch export complete! Check {args.output.resolve()}")
 
-            renderer.render_to_window(scene, camera, window.width, window.height)
+            sel = scene.selected_object()
+            title = f"CG Assignment 2 | Active: {sel.name} ({sel.category_name}) | [H] Help" if sel else "CG Assignment 2"
+            if title != last_title:
+                window.set_title(title)
+                last_title = title
+
+            hud_lines = build_hud_lines(scene, args.batch_size, state["show_hud"])
+            renderer.render_to_window(
+                scene,
+                camera,
+                window.width,
+                window.height,
+                selected_obj=sel,
+                hud_lines=hud_lines,
+            )
             window.swap_buffers()
     finally:
         renderer.close()

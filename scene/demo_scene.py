@@ -8,8 +8,6 @@ from scene.scene_manager import SceneManager
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Cấu hình thẩm mỹ (vị trí, góc xoay, tỷ lệ, màu, texture) cho các model .obj/.ply thêm vào
-# Bạn có thể đổi key bên dưới cho khớp với tên file .obj thứ 4 của bạn (không gồm đuôi .obj)
 CUSTOM_MODEL_CONFIGS = {
     "Office_Table": {
         "position": (0.0, 0.0, -0.8),
@@ -27,7 +25,7 @@ CUSTOM_MODEL_CONFIGS = {
         "category_name": "chair",
         "texture_path": "grid",
     },
-    "roundish chair": {  # Dự phòng nếu bạn giữ nguyên tên file có dấu cách "roundish chair.obj"
+    "roundish chair": {
         "position": (0.0, 0.0, 0.5),
         "rotation": (0.0, 180.0, 0.0),
         "scale": (1.1, 1.1, 1.1),
@@ -36,18 +34,33 @@ CUSTOM_MODEL_CONFIGS = {
         "texture_path": "grid",
     },
     "bunny": {
-        "position": (0.55, 0.0, -0.2),
+        "position": (0.65, 0.0, -0.15),
         "rotation": (0.0, -25.0, 0.0),
         "scale": (0.75, 0.75, 0.75),
         "color": (0.95, 0.80, 0.85),
         "category_name": "bunny",
         "texture_path": None,
     },
+    "bunny_obj": {
+        "position": (0.65, 0.0, -0.15),
+        "rotation": (0.0, -25.0, 0.0),
+        "scale": (0.75, 0.75, 0.75),
+        "color": (0.95, 0.80, 0.85),
+        "category_name": "bunny",
+        "texture_path": None,
+    },
+    "Mug": {
+        "position": (-0.65, 0.0, -0.15),
+        "rotation": (0.0, 35.0, 0.0),
+        "scale": (0.55, 0.55, 0.55),
+        "color": (0.25, 0.72, 0.85),
+        "category_name": "mug",
+        "texture_path": None,
+    },
 }
 
-# Bảng màu và vị trí mặc định đẹp mắt cho file .obj thứ 4 (hoặc các file khác bạn bỏ thêm vào)
 FALLBACK_SLOTS = [
-    {"position": (-0.65, 0.0, -0.2), "rotation": (0.0, 20.0, 0.0), "scale": (0.9, 0.9, 0.9), "color": (0.30, 0.82, 0.65), "texture_path": "checkerboard"},
+    {"position": (-0.75, 0.0, -0.2), "rotation": (0.0, 20.0, 0.0), "scale": (0.9, 0.9, 0.9), "color": (0.30, 0.82, 0.65), "texture_path": "checkerboard"},
     {"position": (1.6, 0.0, -1.2),   "rotation": (0.0, -35.0, 0.0), "scale": (1.0, 1.0, 1.0), "color": (0.85, 0.55, 0.90), "texture_path": "grid"},
     {"position": (-1.6, 0.0, -1.2),  "rotation": (0.0, 40.0, 0.0),  "scale": (1.0, 1.0, 1.0), "color": (0.90, 0.75, 0.30), "texture_path": "stripes"},
 ]
@@ -60,7 +73,6 @@ def create_demo_scene():
     ply_example = load_mesh(models_dir / "example_ascii.ply")
 
     objects = [
-        # Background room geometry (is_background=True -> rendered in RGB & Depth, excluded from bboxes)
         SceneObject(
             "room_floor",
             cube,
@@ -85,7 +97,6 @@ def create_demo_scene():
             texture_path="grid",
             is_background=True,
         ),
-        # Foreground basic objects (dạt nhẹ sang 2 bên để nhường trung tâm cho 4 model .obj mới)
         SceneObject(
             "blue_cube",
             cube,
@@ -122,7 +133,6 @@ def create_demo_scene():
         ),
     ]
 
-    # Tự động nạp toàn bộ các file .obj / .ply bạn bỏ thêm vào thư mục assets/models/
     default_files = {"cube.obj", "pyramid.obj", "example_ascii.ply"}
     extra_files = sorted(
         p for p in models_dir.iterdir()

@@ -22,11 +22,21 @@ class Window:
         self._last_time = glfw.get_time()
         glfw.set_input_mode(self.handle, glfw.STICKY_KEYS, glfw.TRUE)
 
+    def set_title(self, title: str):
+        if self.handle:
+            glfw.set_window_title(self.handle, title)
+
     def set_key_callback(self, callback):
         glfw.set_key_callback(self.handle, callback)
 
     def set_cursor_callback(self, callback):
         glfw.set_cursor_pos_callback(self.handle, callback)
+
+    def set_mouse_button_callback(self, callback):
+        glfw.set_mouse_button_callback(self.handle, callback)
+
+    def set_scroll_callback(self, callback):
+        glfw.set_scroll_callback(self.handle, callback)
 
     def set_mouse_capture(self, captured: bool):
         self.mouse_captured = captured

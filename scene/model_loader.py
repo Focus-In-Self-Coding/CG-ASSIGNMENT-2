@@ -24,15 +24,18 @@ def _triangle_normal(a, b, c):
     return n / length if length > 1e-12 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
 
-
-def _make_mesh(triangles, name):
+def _make_mesh(triangles, name, preserve_uv: bool = False):
     packed = []
     for tri in triangles:
         a, b, c = [np.asarray(v, dtype=np.float32) for v in tri]
         face_normal = _triangle_normal(a[:3], b[:3], c[:3])
         for vertex in (a, b, c):
             pos = vertex[:3]
-            normal = vertex[3:6] if len(vertex) >= 6 and np.linalg.norm(vertex[3:6]) > 1e-8 else face_normal
+            normal = (
+                vertex[3:6]
+                if len(vertex) >= 6 and np.linalg.norm(vertex[3:6]) > 1e-8
+                else face_normal
+            )
             if len(vertex) >= 8:
                 uv = vertex[6:8]
             else:
@@ -46,7 +49,7 @@ def _make_mesh(triangles, name):
         min_pt = positions.min(axis=0)
         max_pt = positions.max(axis=0)
 
-        # Đưa tâm X, Z về 0 và đáy Y chạm đúng mặt đất (Y = 0)
+        # Center X/Z at 0 and place bottom Y at 0
         pivot = np.array([
             (min_pt[0] + max_pt[0]) * 0.5,
             min_pt[1],
@@ -59,8 +62,9 @@ def _make_mesh(triangles, name):
             positions /= max_extent
 
         data[:, :3] = positions
-        data[:, 6] = np.clip(positions[:, 0] + 0.5, 0.0, 1.0)
-        data[:, 7] = np.clip(positions[:, 1] + positions[:, 2] * 0.5, 0.0, 1.0)
+        if not preserve_uv:
+            data[:, 6] = np.clip(positions[:, 0] + 0.5, 0.0, 1.0)
+            data[:, 7] = np.clip(positions[:, 1] + positions[:, 2] * 0.5, 0.0, 1.0)
 
     return Mesh(data, name=name)
 
@@ -68,6 +72,7 @@ def _make_mesh(triangles, name):
 def load_obj(path: str | Path) -> Mesh:
     path = Path(path)
     positions, normals, texcoords, triangles = [], [], [], []
+    has_any_uv = False
     for line_no, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -99,6 +104,7 @@ def load_obj(path: str | Path) -> Mesh:
                 normal = normals[ni] if ni is not None and 0 <= ni < len(normals) else np.zeros(3, dtype=np.float32)
                 if ti is not None and 0 <= ti < len(texcoords):
                     uv = texcoords[ti]
+                    has_any_uv = True
                 else:
                     uv = np.array([point[0] * 0.5 + 0.5, (point[1] + point[2]) * 0.5 + 0.5], dtype=np.float32)
                 face.append(np.concatenate((point, normal, uv)))
@@ -106,7 +112,7 @@ def load_obj(path: str | Path) -> Mesh:
                 triangles.append((face[0], face[i], face[i + 1]))
     if not triangles:
         raise ValueError(f"No faces found in OBJ file: {path}")
-    return _make_mesh(triangles, path.stem)
+    return _make_mesh(triangles, path.stem, preserve_uv=has_any_uv)
 
 
 def load_ply(path: str | Path) -> Mesh:
@@ -116,7 +122,7 @@ def load_ply(path: str | Path) -> Mesh:
         if first_line != "ply":
             raise ValueError(f"Not a PLY file: {path}")
         vertex_count = face_count = 0
-        vertex_properties = []  # list of (type_str, name)
+        vertex_properties = []
         face_count_type = "uchar"
         face_index_type = "int"
         current_element = None
@@ -205,10 +211,9 @@ def load_ply(path: str | Path) -> Mesh:
 
     if not triangles:
         raise ValueError(f"No faces found in PLY file: {path}")
-    return _make_mesh(triangles, path.stem)
+    return _make_mesh(triangles, path.stem, preserve_uv=has_uv)
 
 
-# Giữ alias load_ascii_ply để tương thích với mọi lệnh import cũ
 load_ascii_ply = load_ply
 
 

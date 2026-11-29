@@ -1,12 +1,33 @@
-"""OpenGL renderer with RGB (Phong + Texture), instance-ID, and depth capture passes."""
+"""OpenGL renderer with RGB (Phong + Texture), instance-ID, occlusion, depth, and preview HUD."""
 from __future__ import annotations
+import ctypes
 from pathlib import Path
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from OpenGL.GL import *
 import glm
 
 from annotations.depth_map import depth_buffer_to_meters
+
+
+_HUD_VS = """#version 330 core
+layout (location = 0) in vec2 a_pos;
+layout (location = 1) in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+_HUD_FS = """#version 330 core
+in vec2 v_uv;
+out vec4 FragColor;
+uniform sampler2D u_hud_tex;
+void main() {
+    FragColor = texture(u_hud_tex, v_uv);
+}
+"""
 
 
 class Renderer:
@@ -15,8 +36,19 @@ class Renderer:
         self.shader_dir = Path(shader_dir)
         self.rgb_program = self._create_program("vertex.glsl", "fragment.glsl")
         self.seg_program = self._create_program("vertex.glsl", "segmentation.glsl")
+        self.hud_program = self._create_program_from_sources(_HUD_VS, _HUD_FS)
         self.texture_cache: dict[str, int] = {}
+        self._mesh_bounds_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._hud_text_cache: str = ""
+        self._hud_tex = 0
+        self._hud_vao = 0
+        self._hud_vbo = 0
+        self._box_vao = 0
+        self._box_vbo = 0
         self._create_framebuffer()
+        self._init_preview_overlays()
+        glPixelStorei(GL_PACK_ALIGNMENT, 1)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         glEnable(GL_DEPTH_TEST)
         glDepthFunc(GL_LESS)
         glDisable(GL_CULL_FACE)
@@ -33,9 +65,9 @@ class Renderer:
             raise RuntimeError(f"Shader compilation failed ({kind}):\n{message}")
         return shader
 
-    def _create_program(self, vertex_name, fragment_name):
-        vs = self._compile_shader(self._read_shader(vertex_name), GL_VERTEX_SHADER)
-        fs = self._compile_shader(self._read_shader(fragment_name), GL_FRAGMENT_SHADER)
+    def _create_program_from_sources(self, vs_src: str, fs_src: str):
+        vs = self._compile_shader(vs_src, GL_VERTEX_SHADER)
+        fs = self._compile_shader(fs_src, GL_FRAGMENT_SHADER)
         program = glCreateProgram()
         glAttachShader(program, vs)
         glAttachShader(program, fs)
@@ -46,6 +78,48 @@ class Renderer:
             message = glGetProgramInfoLog(program).decode("utf-8", errors="replace")
             raise RuntimeError(f"Shader link failed:\n{message}")
         return program
+
+    def _create_program(self, vertex_name, fragment_name):
+        return self._create_program_from_sources(
+            self._read_shader(vertex_name),
+            self._read_shader(fragment_name),
+        )
+
+    def _init_preview_overlays(self):
+        # 1. Unit wireframe cube [0, 1]^3 for highlighting selected object in preview
+        edges = np.array([
+            [0,0,0],[1,0,0], [1,0,0],[1,0,1], [1,0,1],[0,0,1], [0,0,1],[0,0,0],
+            [0,1,0],[1,1,0], [1,1,0],[1,1,1], [1,1,1],[0,1,1], [0,1,1],[0,1,0],
+            [0,0,0],[0,1,0], [1,0,0],[1,1,0], [1,0,1],[1,1,1], [0,0,1],[0,1,1],
+        ], dtype=np.float32)
+        self._box_vao = glGenVertexArrays(1)
+        self._box_vbo = glGenBuffers(1)
+        glBindVertexArray(self._box_vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self._box_vbo)
+        glBufferData(GL_ARRAY_BUFFER, edges.nbytes, edges, GL_STATIC_DRAW)
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * edges.itemsize, ctypes.c_void_p(0))
+        glBindVertexArray(0)
+
+        # 2. Screen-space quad VAO/VBO + RGBA texture for HUD text
+        self._hud_vao = glGenVertexArrays(1)
+        self._hud_vbo = glGenBuffers(1)
+        glBindVertexArray(self._hud_vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self._hud_vbo)
+        glBufferData(GL_ARRAY_BUFFER, 6 * 4 * 4, None, GL_DYNAMIC_DRAW)
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, ctypes.c_void_p(0))
+        glEnableVertexAttribArray(1)
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, ctypes.c_void_p(8))
+        glBindVertexArray(0)
+
+        self._hud_tex = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self._hud_tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glBindTexture(GL_TEXTURE_2D, 0)
 
     def _create_framebuffer(self):
         self.fbo = glGenFramebuffers(1)
@@ -80,7 +154,6 @@ class Renderer:
         if key in self.texture_cache:
             return self.texture_cache[key]
 
-        # Hỗ trợ cả procedural texture ("checkerboard", "grid", "wood") và file ảnh thực tế
         if key == "checkerboard":
             size = 256
             y, x = np.ogrid[:size, :size]
@@ -102,6 +175,7 @@ class Renderer:
 
         tex_id = glGenTextures(1)
         glBindTexture(GL_TEXTURE_2D, tex_id)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR)
@@ -122,7 +196,7 @@ class Renderer:
         glUniformMatrix4fv(self._uniform(program, name), 1, GL_FALSE,
                            glm.value_ptr(matrix))
 
-    def _render_scene(self, scene, camera, program, segmentation=False):
+    def _render_scene(self, scene, camera, program, segmentation=False, target_objects=None):
         glUseProgram(program)
         view = camera.view_matrix()
         projection = camera.projection_matrix(self.width / self.height)
@@ -136,7 +210,8 @@ class Renderer:
                         camera.position.x, camera.position.y, camera.position.z)
             glUniform3f(self._uniform(program, "u_light_color"), *light_color)
 
-        for obj in scene.objects:
+        objects = scene.objects if target_objects is None else target_objects
+        for obj in objects:
             model = obj.model_matrix()
             self._mat4(program, "u_model", model)
             if segmentation:
@@ -162,6 +237,96 @@ class Renderer:
         glBindTexture(GL_TEXTURE_2D, 0)
         glUseProgram(0)
 
+    def _draw_selection_box(self, obj, camera, aspect: float):
+        if obj is None:
+            return
+        mesh_key = id(obj.mesh)
+        if mesh_key not in self._mesh_bounds_cache:
+            pts = obj.mesh.vertices[:, :3]
+            self._mesh_bounds_cache[mesh_key] = (pts.min(axis=0), pts.max(axis=0))
+        bmin, bmax = self._mesh_bounds_cache[mesh_key]
+        pad = 0.015
+        bmin_p = bmin - pad
+        size = np.maximum((bmax + pad) - bmin_p, 1e-4)
+
+        box_model = obj.model_matrix()
+        box_model = glm.translate(box_model, glm.vec3(float(bmin_p[0]), float(bmin_p[1]), float(bmin_p[2])))
+        box_model = glm.scale(box_model, glm.vec3(float(size[0]), float(size[1]), float(size[2])))
+
+        glUseProgram(self.seg_program)
+        self._mat4(self.seg_program, "u_model", box_model)
+        self._mat4(self.seg_program, "u_view", camera.view_matrix())
+        self._mat4(self.seg_program, "u_projection", camera.projection_matrix(aspect))
+        glUniform3f(self._uniform(self.seg_program, "u_object_color"), 1.0, 0.92, 0.15)
+        glBindVertexArray(self._box_vao)
+        glDrawArrays(GL_LINES, 0, 24)
+        glBindVertexArray(0)
+        glUseProgram(0)
+
+    def _draw_hud_overlay(self, lines: list[str], window_width: int, window_height: int):
+        if not lines:
+            return
+        joined = "\n".join(lines)
+        if joined != self._hud_text_cache:
+            self._hud_text_cache = joined
+            font = ImageFont.load_default()
+            pad_x, pad_y = 10, 8
+            line_h = 15
+            max_chars = max(len(line) for line in lines)
+            tex_w = max(260, max_chars * 6 + pad_x * 2)
+            tex_h = len(lines) * line_h + pad_y * 2
+
+            img = Image.new("RGBA", (tex_w, tex_h), (12, 16, 24, 195))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([0, 0, tex_w - 1, tex_h - 1], outline=(90, 175, 255, 220), width=1)
+            for idx, line in enumerate(lines):
+                color = (255, 235, 110, 255) if idx == 0 else (235, 242, 250, 255)
+                draw.text((pad_x, pad_y + idx * line_h), line, fill=color, font=font)
+
+            rgba = np.asarray(img.transpose(Image.FLIP_TOP_BOTTOM), dtype=np.uint8)
+            self._hud_size = (tex_w, tex_h)
+            glBindTexture(GL_TEXTURE_2D, self._hud_tex)
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tex_w, tex_h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+            glBindTexture(GL_TEXTURE_2D, 0)
+
+        tex_w, tex_h = self._hud_size
+        scale_ui = 1.35
+        disp_w = tex_w * scale_ui
+        disp_h = tex_h * scale_ui
+        x0 = -1.0 + (24.0 / max(window_width, 1))
+        y1 = 1.0 - (24.0 / max(window_height, 1))
+        x1 = x0 + (2.0 * disp_w / max(window_width, 1))
+        y0 = y1 - (2.0 * disp_h / max(window_height, 1))
+
+        quad = np.array([
+            x0, y0, 0.0, 0.0,
+            x1, y0, 1.0, 0.0,
+            x1, y1, 1.0, 1.0,
+            x0, y0, 0.0, 0.0,
+            x1, y1, 1.0, 1.0,
+            x0, y1, 0.0, 1.0,
+        ], dtype=np.float32)
+
+        glDisable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glUseProgram(self.hud_program)
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self._hud_tex)
+        glUniform1i(self._uniform(self.hud_program, "u_hud_tex"), 0)
+
+        glBindVertexArray(self._hud_vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self._hud_vbo)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, quad.nbytes, quad)
+        glDrawArrays(GL_TRIANGLES, 0, 6)
+        glBindVertexArray(0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glUseProgram(0)
+        glDisable(GL_BLEND)
+        glEnable(GL_DEPTH_TEST)
+
     def _begin_offscreen(self, clear_color=(0.055, 0.065, 0.085, 1.0)):
         glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
         glViewport(0, 0, self.width, self.height)
@@ -177,24 +342,49 @@ class Renderer:
                           GL_COLOR_BUFFER_BIT, GL_NEAREST)
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
 
-    def render_to_window(self, scene, camera, window_width=None, window_height=None):
+    def render_to_window(self, scene, camera, window_width=None, window_height=None,
+                         selected_obj=None, hud_lines: list[str] | None = None):
+        ww = window_width or self.width
+        wh = window_height or self.height
         bg = getattr(scene, "background_color", (0.055, 0.065, 0.085, 1.0))
         self._begin_offscreen(clear_color=bg)
         self._render_scene(scene, camera, self.rgb_program, segmentation=False)
-        self._blit_to_screen(window_width, window_height)
+        self._blit_to_screen(ww, wh)
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        glViewport(0, 0, ww, wh)
+        if selected_obj is not None:
+            self._draw_selection_box(selected_obj, camera, ww / max(wh, 1))
+        if hud_lines:
+            self._draw_hud_overlay(hud_lines, ww, wh)
 
     def _read_color(self):
+        glPixelStorei(GL_PACK_ALIGNMENT, 1)
         raw = glReadPixels(0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE)
         image = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 4)
         return np.flipud(image[:, :, :3]).copy()
 
     def _read_depth(self):
+        glPixelStorei(GL_PACK_ALIGNMENT, 1)
         raw = glReadPixels(0, 0, self.width, self.height, GL_DEPTH_COMPONENT, GL_FLOAT)
         depth = np.frombuffer(raw, dtype=np.float32).reshape(self.height, self.width)
         return np.flipud(depth).copy()
 
+    def _measure_unoccluded_pixels(self, scene, camera) -> dict[int, int]:
+        """Render each foreground object in isolation to compute exact occlusion ratios."""
+        unoccluded: dict[int, int] = {}
+        for obj in scene.objects:
+            if getattr(obj, "is_background", False):
+                continue
+            self._begin_offscreen(clear_color=(0.0, 0.0, 0.0, 1.0))
+            self._render_scene(scene, camera, self.seg_program, segmentation=True, target_objects=[obj])
+            glFinish()
+            solo = self._read_color()
+            unoccluded[int(obj.instance_id)] = int(np.count_nonzero(np.any(solo > 0, axis=-1)))
+        return unoccluded
+
     def capture(self, scene, camera):
-        """Render and return arrays with top-left image origin."""
+        """Render clean dataset arrays (no HUD/wireframes) with top-left image origin."""
         bg = getattr(scene, "background_color", (0.055, 0.065, 0.085, 1.0))
         self._begin_offscreen(clear_color=bg)
         self._render_scene(scene, camera, self.rgb_program, segmentation=False)
@@ -203,13 +393,15 @@ class Renderer:
         depth_buffer = self._read_depth()
         depth_meters = depth_buffer_to_meters(depth_buffer, camera.near, camera.far)
 
-        # Render a second pass where every object has a unique integer ID encoded as RGB.
         glDisable(GL_DITHER)
         glDisable(GL_BLEND)
         self._begin_offscreen(clear_color=(0.0, 0.0, 0.0, 1.0))
         self._render_scene(scene, camera, self.seg_program, segmentation=True)
         glFinish()
         segmentation = self._read_color()
+
+        unoccluded_pixels = self._measure_unoccluded_pixels(scene, camera)
+
         glEnable(GL_DITHER)
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         return {
@@ -217,18 +409,29 @@ class Renderer:
             "depth_meters": depth_meters,
             "depth_buffer": depth_buffer,
             "segmentation": segmentation,
+            "unoccluded_pixels": unoccluded_pixels,
         }
 
     def close(self):
-        for program in (getattr(self, "rgb_program", 0), getattr(self, "seg_program", 0)):
+        for program in (
+            getattr(self, "rgb_program", 0),
+            getattr(self, "seg_program", 0),
+            getattr(self, "hud_program", 0),
+        ):
             if program:
                 glDeleteProgram(program)
-        for name in ("color_texture", "depth_texture"):
+        for name in ("color_texture", "depth_texture", "_hud_tex"):
             value = getattr(self, name, 0)
             if value:
                 glDeleteTextures([value])
         if getattr(self, "texture_cache", None):
             glDeleteTextures(list(self.texture_cache.values()))
             self.texture_cache.clear()
+        for vbo in (getattr(self, "_hud_vbo", 0), getattr(self, "_box_vbo", 0)):
+            if vbo:
+                glDeleteBuffers(1, [vbo])
+        for vao in (getattr(self, "_hud_vao", 0), getattr(self, "_box_vao", 0)):
+            if vao:
+                glDeleteVertexArrays(1, [vao])
         if getattr(self, "fbo", 0):
             glDeleteFramebuffers(1, [self.fbo])
