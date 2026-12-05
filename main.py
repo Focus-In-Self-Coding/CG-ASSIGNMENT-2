@@ -13,6 +13,9 @@ from dataset.exporter import DatasetExporter
 from scene.demo_scene import create_demo_scene
 
 
+VIEW_MODES = ["rgb", "segmentation", "depth"]
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Synthetic image generator")
     parser.add_argument("--width", type=int, default=1280)
@@ -25,24 +28,25 @@ def parse_args():
     return parser.parse_args()
 
 
-def build_hud_lines(scene, batch_size: int, show_hud: bool) -> list[str]:
+def build_hud_lines(scene, batch_size: int, show_hud: bool, view_mode: str) -> list[str]:
     sel = scene.selected_object()
+    mode_label = view_mode.upper()
     if not show_hud:
         if sel is None:
-            return ["Press [H] to show controls"]
-        return [f"Selected: {sel.name} ({sel.category_name}) | Press [H] for controls"]
+            return [f"View: {mode_label} | Press [H] to show controls"]
+        return [f"View: {mode_label} | Selected: {sel.name} ({sel.category_name}) | [H] Help"]
 
     if sel is not None:
         px, py, pz = sel.position
-        header = f"SELECTED: {sel.name} [class={sel.category_name}, id={sel.instance_id}] pos=({px:.2f}, {py:.2f}, {pz:.2f})"
+        header = f"VIEW: {mode_label} | SELECTED: {sel.name} [{sel.category_name}, id={sel.instance_id}] ({px:.2f}, {py:.2f}, {pz:.2f})"
     else:
-        header = "SELECTED: None"
+        header = f"VIEW: {mode_label} | SELECTED: None"
 
     return [
         header,
         "Camera : Left-Drag Orbit | Right-Drag Look | Wheel Zoom | WASD/QE Move",
         "Object : [TAB] Next Obj | [Arrows/PgUp/PgDn] Move | [ [ / ] ] Rotate | [-/=] Scale",
-        f"Scene  : [L] Light | [G] Background | [R] Randomize | [X] Save 1 | [B] Batch ({batch_size})",
+        f"Scene  : [V] View Mode | [L] Light | [G] Background | [R] Randomize | [X] Save | [B] Batch ({batch_size})",
         "UI     : [H] Hide/Show Help | [ESC] Quit",
     ]
 
@@ -54,7 +58,7 @@ def main():
     scene = create_demo_scene()
     renderer = Renderer(args.width, args.height, Path(__file__).parent / "shaders")
     exporter = DatasetExporter(args.output)
-    state = {"capture": False, "randomize": False, "batch": 0, "show_hud": True}
+    state = {"capture": False, "randomize": False, "batch": 0, "show_hud": True, "view_idx": 0}
 
     def on_key(handle, key, _scancode, action, _mods):
         if action not in (glfw.PRESS, glfw.REPEAT):
@@ -66,6 +70,9 @@ def main():
                 glfw.set_window_should_close(handle, True)
         elif key == glfw.KEY_H and action == glfw.PRESS:
             state["show_hud"] = not state["show_hud"]
+        elif key == glfw.KEY_V and action == glfw.PRESS:
+            state["view_idx"] = (state["view_idx"] + 1) % len(VIEW_MODES)
+            print(f"Preview view mode: {VIEW_MODES[state['view_idx']].upper()}")
         elif key == glfw.KEY_X and action == glfw.PRESS:
             state["capture"] = True
         elif key == glfw.KEY_R and action == glfw.PRESS:
@@ -150,12 +157,16 @@ def main():
                 print(f"Batch export complete! Check {args.output.resolve()}")
 
             sel = scene.selected_object()
-            title = f"CG Assignment 2 | Active: {sel.name} ({sel.category_name}) | [H] Help" if sel else "CG Assignment 2"
+            view_mode = VIEW_MODES[state["view_idx"]]
+            title = (
+                f"CG Assignment 2 | View: {view_mode.upper()} | Active: {sel.name} ({sel.category_name}) | [H] Help"
+                if sel else f"CG Assignment 2 | View: {view_mode.upper()}"
+            )
             if title != last_title:
                 window.set_title(title)
                 last_title = title
 
-            hud_lines = build_hud_lines(scene, args.batch_size, state["show_hud"])
+            hud_lines = build_hud_lines(scene, args.batch_size, state["show_hud"], view_mode)
             renderer.render_to_window(
                 scene,
                 camera,
@@ -163,6 +174,7 @@ def main():
                 window.height,
                 selected_obj=sel,
                 hud_lines=hud_lines,
+                view_mode=view_mode,
             )
             window.swap_buffers()
     finally:

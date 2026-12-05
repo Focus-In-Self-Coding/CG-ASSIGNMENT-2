@@ -1,4 +1,4 @@
-"""OpenGL renderer with RGB (Phong + Texture), instance-ID, occlusion, depth, and preview HUD."""
+"""OpenGL renderer with RGB, live Segmentation/Depth preview modes, and dataset capture."""
 from __future__ import annotations
 import ctypes
 from pathlib import Path
@@ -7,7 +7,8 @@ from PIL import Image, ImageDraw, ImageFont
 from OpenGL.GL import *
 import glm
 
-from annotations.depth_map import depth_buffer_to_meters
+from annotations.depth_map import depth_buffer_to_meters, depth_preview_u16
+from annotations.segmentation import decode_instance_ids, colorize_instance_ids
 
 
 _HUD_VS = """#version 330 core
@@ -45,6 +46,7 @@ class Renderer:
         self._hud_vbo = 0
         self._box_vao = 0
         self._box_vbo = 0
+        self._preview_tex = 0
         self._create_framebuffer()
         self._init_preview_overlays()
         glPixelStorei(GL_PACK_ALIGNMENT, 1)
@@ -86,7 +88,6 @@ class Renderer:
         )
 
     def _init_preview_overlays(self):
-        # 1. Unit wireframe cube [0, 1]^3 for highlighting selected object in preview
         edges = np.array([
             [0,0,0],[1,0,0], [1,0,0],[1,0,1], [1,0,1],[0,0,1], [0,0,1],[0,0,0],
             [0,1,0],[1,1,0], [1,1,0],[1,1,1], [1,1,1],[0,1,1], [0,1,1],[0,1,0],
@@ -101,7 +102,6 @@ class Renderer:
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * edges.itemsize, ctypes.c_void_p(0))
         glBindVertexArray(0)
 
-        # 2. Screen-space quad VAO/VBO + RGBA texture for HUD text
         self._hud_vao = glGenVertexArrays(1)
         self._hud_vbo = glGenBuffers(1)
         glBindVertexArray(self._hud_vao)
@@ -115,6 +115,13 @@ class Renderer:
 
         self._hud_tex = glGenTextures(1)
         glBindTexture(GL_TEXTURE_2D, self._hud_tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+        self._preview_tex = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self._preview_tex)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
@@ -154,21 +161,43 @@ class Renderer:
         if key in self.texture_cache:
             return self.texture_cache[key]
 
+        size = 256
+        y, x = np.ogrid[:size, :size]
         if key == "checkerboard":
-            size = 256
-            y, x = np.ogrid[:size, :size]
             mask = ((x // 32) + (y // 32)) % 2 == 0
-            img = np.where(mask[..., None], [220, 220, 225], [70, 75, 85]).astype(np.uint8)
+            img = np.where(mask[..., None], [228, 228, 232], [85, 90, 102]).astype(np.uint8)
         elif key == "grid":
-            size = 256
-            img = np.full((size, size, 3), 200, dtype=np.uint8)
-            img[::32, :] = [50, 60, 70]
-            img[:, ::32] = [50, 60, 70]
+            img = np.full((size, size, 3), 215, dtype=np.uint8)
+            img[::32, :] = [125, 132, 142]
+            img[:, ::32] = [125, 132, 142]
         elif key == "stripes":
-            size = 256
-            y, x = np.ogrid[:size, :size]
             mask = ((x + y) // 24) % 2 == 0
-            img = np.where(mask[..., None], [240, 240, 240], [150, 150, 150]).astype(np.uint8)
+            img = np.where(mask[..., None], [240, 240, 240], [165, 165, 165]).astype(np.uint8)
+        elif key == "wood":
+            xf = x / float(size)
+            yf = y / float(size)
+            rings = np.sin((xf * 10.0 + np.sin(yf * 6.0) * 0.45) * np.pi)
+            grain = np.sin(yf * 90.0 + xf * 12.0) * 0.12
+            tone = np.clip(0.76 + 0.16 * rings + grain, 0.45, 1.0)
+            img = np.stack([tone * 245, tone * 215, tone * 185], axis=-1).astype(np.uint8)
+        elif key == "fabric":
+            warp = ((x // 2) % 2 == 0).astype(np.float32)
+            weft = ((y // 2) % 2 == 0).astype(np.float32)
+            weave = 0.78 + 0.14 * (warp * 0.6 + weft * 0.4)
+            img = np.repeat((weave[..., None] * 245).astype(np.uint8), 3, axis=-1)
+        elif key == "tile":
+            img = np.full((size, size, 3), 225, dtype=np.uint8)
+            tile_id = ((x // 64) + (y // 64) * 3) % 3
+            img[tile_id == 1] = [212, 212, 216]
+            img[tile_id == 2] = [234, 233, 229]
+            grout = (x % 64 < 2) | (y % 64 < 2)
+            img[grout] = [140, 142, 148]
+        elif key == "marble":
+            xf = x / float(size)
+            yf = y / float(size)
+            vein = np.abs(np.sin((xf * 3.2 + yf * 2.4 + np.sin(xf * 9.0) * 0.25) * np.pi))
+            val = np.clip(215 + 38 * (vein ** 0.45), 175, 252).astype(np.uint8)
+            img = np.stack([val, val, np.clip(val + 3, 0, 255)], axis=-1).astype(np.uint8)
         else:
             pil_img = Image.open(key).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
             img = np.asarray(pil_img, dtype=np.uint8)
@@ -236,6 +265,38 @@ class Renderer:
             obj.mesh.draw()
         glBindTexture(GL_TEXTURE_2D, 0)
         glUseProgram(0)
+
+    def _draw_fullscreen_rgb(self, rgb_top_down: np.ndarray, window_width: int, window_height: int):
+        flipped = np.ascontiguousarray(np.flipud(rgb_top_down), dtype=np.uint8)
+        h, w = flipped.shape[:2]
+        glBindTexture(GL_TEXTURE_2D, self._preview_tex)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, flipped)
+
+        quad = np.array([
+            -1.0, -1.0, 0.0, 0.0,
+             1.0, -1.0, 1.0, 0.0,
+             1.0,  1.0, 1.0, 1.0,
+            -1.0, -1.0, 0.0, 0.0,
+             1.0,  1.0, 1.0, 1.0,
+            -1.0,  1.0, 0.0, 1.0,
+        ], dtype=np.float32)
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        glViewport(0, 0, window_width, window_height)
+        glDisable(GL_DEPTH_TEST)
+        glUseProgram(self.hud_program)
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self._preview_tex)
+        glUniform1i(self._uniform(self.hud_program, "u_hud_tex"), 0)
+        glBindVertexArray(self._hud_vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self._hud_vbo)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, quad.nbytes, quad)
+        glDrawArrays(GL_TRIANGLES, 0, 6)
+        glBindVertexArray(0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glUseProgram(0)
+        glEnable(GL_DEPTH_TEST)
 
     def _draw_selection_box(self, obj, camera, aspect: float):
         if obj is None:
@@ -343,13 +404,34 @@ class Renderer:
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
 
     def render_to_window(self, scene, camera, window_width=None, window_height=None,
-                         selected_obj=None, hud_lines: list[str] | None = None):
+                         selected_obj=None, hud_lines: list[str] | None = None,
+                         view_mode: str = "rgb"):
         ww = window_width or self.width
         wh = window_height or self.height
-        bg = getattr(scene, "background_color", (0.055, 0.065, 0.085, 1.0))
-        self._begin_offscreen(clear_color=bg)
-        self._render_scene(scene, camera, self.rgb_program, segmentation=False)
-        self._blit_to_screen(ww, wh)
+        bg = getattr(scene, "background_color", (0.12, 0.15, 0.20, 1.0))
+
+        if view_mode == "segmentation":
+            glDisable(GL_DITHER)
+            self._begin_offscreen(clear_color=(0.0, 0.0, 0.0, 1.0))
+            self._render_scene(scene, camera, self.seg_program, segmentation=True)
+            glFinish()
+            seg_rgb = self._read_color()
+            glEnable(GL_DITHER)
+            vis = colorize_instance_ids(decode_instance_ids(seg_rgb))
+            self._draw_fullscreen_rgb(vis, ww, wh)
+        elif view_mode == "depth":
+            self._begin_offscreen(clear_color=bg)
+            self._render_scene(scene, camera, self.rgb_program, segmentation=False)
+            glFinish()
+            depth_m = depth_buffer_to_meters(self._read_depth(), camera.near, camera.far)
+            d16 = depth_preview_u16(depth_m)
+            d8 = (d16 >> 8).astype(np.uint8)
+            depth_vis = np.stack([d8 // 3, d8, np.minimum(255, d8.astype(np.uint16) * 2).astype(np.uint8)], axis=-1)
+            self._draw_fullscreen_rgb(depth_vis, ww, wh)
+        else:
+            self._begin_offscreen(clear_color=bg)
+            self._render_scene(scene, camera, self.rgb_program, segmentation=False)
+            self._blit_to_screen(ww, wh)
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         glViewport(0, 0, ww, wh)
@@ -385,7 +467,7 @@ class Renderer:
 
     def capture(self, scene, camera):
         """Render clean dataset arrays (no HUD/wireframes) with top-left image origin."""
-        bg = getattr(scene, "background_color", (0.055, 0.065, 0.085, 1.0))
+        bg = getattr(scene, "background_color", (0.12, 0.15, 0.20, 1.0))
         self._begin_offscreen(clear_color=bg)
         self._render_scene(scene, camera, self.rgb_program, segmentation=False)
         glFinish()
@@ -420,7 +502,7 @@ class Renderer:
         ):
             if program:
                 glDeleteProgram(program)
-        for name in ("color_texture", "depth_texture", "_hud_tex"):
+        for name in ("color_texture", "depth_texture", "_hud_tex", "_preview_tex"):
             value = getattr(self, name, 0)
             if value:
                 glDeleteTextures([value])

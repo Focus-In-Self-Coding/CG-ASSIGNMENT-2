@@ -5,17 +5,17 @@ import random
 
 
 LIGHTING_PRESETS = [
-    ((3.5, 6.0, 4.0), (1.0, 1.0, 1.0)),       # Neutral studio key
-    ((-4.0, 5.5, 3.5), (1.0, 0.90, 0.78)),    # Warm afternoon
-    ((0.0, 7.0, 2.5), (0.82, 0.90, 1.0)),     # Cool overhead
-    ((4.5, 3.2, -1.5), (1.0, 0.85, 0.85)),    # Side rim light
+    ((3.5, 6.0, 4.0), (1.0, 0.98, 0.95)),       # Warm studio key
+    ((-4.2, 5.5, 3.5), (1.0, 0.88, 0.74)),      # Golden afternoon
+    ((0.0, 7.2, 2.8), (0.84, 0.91, 1.0)),       # Cool daylight
+    ((4.5, 3.6, -1.2), (1.0, 0.84, 0.82)),      # Side accent light
 ]
 
 BACKGROUND_PRESETS = [
-    ((0.055, 0.065, 0.085, 1.0), "checkerboard", (0.85, 0.85, 0.88), "grid", (0.75, 0.80, 0.86)),
-    ((0.12, 0.14, 0.18, 1.0), "grid", (0.78, 0.76, 0.72), "stripes", (0.86, 0.82, 0.76)),
-    ((0.04, 0.08, 0.09, 1.0), "stripes", (0.70, 0.78, 0.75), "checkerboard", (0.68, 0.76, 0.80)),
-    ((0.16, 0.13, 0.11, 1.0), None, (0.62, 0.56, 0.50), None, (0.82, 0.79, 0.74)),
+    ((0.12, 0.15, 0.20, 1.0), "tile", (0.88, 0.87, 0.84), "grid", (0.82, 0.85, 0.89)),
+    ((0.15, 0.14, 0.13, 1.0), "wood", (0.76, 0.62, 0.48), "marble", (0.86, 0.84, 0.80)),
+    ((0.08, 0.12, 0.14, 1.0), "checkerboard", (0.82, 0.83, 0.86), "stripes", (0.74, 0.80, 0.85)),
+    ((0.17, 0.15, 0.13, 1.0), "marble", (0.84, 0.82, 0.79), None, (0.85, 0.82, 0.78)),
 ]
 
 
@@ -24,8 +24,8 @@ class SceneManager:
         self,
         objects=None,
         light_pos=(3.5, 6.0, 4.0),
-        light_color=(1.0, 1.0, 1.0),
-        background_color=(0.055, 0.065, 0.085, 1.0),
+        light_color=(1.0, 0.98, 0.95),
+        background_color=(0.12, 0.15, 0.20, 1.0),
     ):
         self.objects = list(objects or [])
         ids = [obj.instance_id for obj in self.objects]
@@ -102,71 +102,120 @@ class SceneManager:
                 obj.color = wall_col
 
     def randomize(self, camera=None, rng: random.Random | None = None):
-        """Randomize object poses, textures/colors, lighting, background, and camera viewpoint."""
+        """Randomize object poses (floor + tabletop), materials, lighting, and camera."""
         rng = rng or random
-        placed_positions: list[tuple[float, float]] = []
-        textures = [None, "checkerboard", "grid", "stripes"]
+        placed_floor: list[tuple[float, float]] = []
+        placed_table: list[tuple[float, float]] = []
+        textures = [None, "wood", "fabric", "marble", "tile", "checkerboard", "grid", "stripes"]
+
+        # Place large furniture first so small items can spawn on top of the table
+        ordered_fg = sorted(
+            self.foreground_objects(),
+            key=lambda o: 0 if o.category_name in ("table", "chair") else 1,
+        )
+        table_obj = None
 
         for obj in self.objects:
             if getattr(obj, "is_background", False):
-                obj.texture_path = rng.choice(textures)
+                obj.texture_path = rng.choice(["tile", "wood", "marble", "checkerboard", "grid"])
                 obj.color = (
-                    rng.uniform(0.55, 0.92),
-                    rng.uniform(0.55, 0.92),
-                    rng.uniform(0.55, 0.92),
+                    rng.uniform(0.65, 0.92),
+                    rng.uniform(0.65, 0.92),
+                    rng.uniform(0.65, 0.92),
                 )
+
+        for obj in ordered_fg:
+            if obj.category_name == "table":
+                px = rng.uniform(-0.8, 0.8)
+                pz = rng.uniform(-1.6, -0.5)
+                s = rng.uniform(2.0, 2.5)
+                obj.position = (px, 0.0, pz)
+                obj.rotation = (0.0, rng.uniform(-25.0, 25.0), 0.0)
+                obj.scale = (s, s, s)
+                obj.color = (rng.uniform(0.60, 0.88), rng.uniform(0.42, 0.65), rng.uniform(0.26, 0.45))
+                obj.texture_path = rng.choice(["wood", "marble", "stripes"])
+                placed_floor.append((px, pz))
+                table_obj = obj
+                continue
+
+            # Small props have a 65% chance to spawn on top of the table if available
+            put_on_table = (
+                table_obj is not None
+                and obj.category_name in ("mug", "bunny", "tetrahedron")
+                and rng.random() < 0.65
+            )
+            if put_on_table:
+                tx, _, tz = table_obj.position
+                top_y = table_obj.position[1] + getattr(table_obj.mesh, "max_y", 0.4) * table_obj.scale[1]
+                ox, oz = 0.0, 0.0
+                for _ in range(30):
+                    cand_ox = rng.uniform(-0.55, 0.55)
+                    cand_oz = rng.uniform(-0.28, 0.28)
+                    if all(math.hypot(cand_ox - x, cand_oz - z) >= 0.32 for x, z in placed_table):
+                        ox, oz = cand_ox, cand_oz
+                        break
+                placed_table.append((ox, oz))
+                yaw_rad = math.radians(table_obj.rotation[1])
+                wx = tx + ox * math.cos(yaw_rad) + oz * math.sin(yaw_rad)
+                wz = tz - ox * math.sin(yaw_rad) + oz * math.cos(yaw_rad)
+                s = rng.uniform(0.32, 0.50)
+                obj.position = (wx, top_y, wz)
+                obj.rotation = (0.0, rng.uniform(0.0, 360.0), 0.0)
+                obj.scale = (s, s, s)
+                obj.color = (rng.uniform(0.30, 0.96), rng.uniform(0.30, 0.96), rng.uniform(0.30, 0.96))
+                obj.texture_path = rng.choice([None, "marble", "fabric", "grid"])
                 continue
 
             px, pz = 0.0, 0.0
-            for _ in range(40):
-                cand_x = rng.uniform(-2.6, 2.6)
-                cand_z = rng.uniform(-2.6, 1.4)
-                if all(math.hypot(cand_x - ox, cand_z - oz) >= 1.15 for ox, oz in placed_positions):
+            for _ in range(45):
+                cand_x = rng.uniform(-2.7, 2.7)
+                cand_z = rng.uniform(-2.7, 1.5)
+                if all(math.hypot(cand_x - ox, cand_z - oz) >= 1.25 for ox, oz in placed_floor):
                     px, pz = cand_x, cand_z
                     break
-            placed_positions.append((px, pz))
+            placed_floor.append((px, pz))
 
-            s = rng.uniform(0.75, 1.25)
-            sy = rng.uniform(0.8, 1.35)
+            s = rng.uniform(0.80, 1.25)
+            sy = s if obj.category_name == "chair" else rng.uniform(0.80, 1.30)
             min_y = getattr(obj.mesh, "min_y", 0.0)
             base_y = -min_y * sy if min_y < -1e-4 else 0.0
             obj.position = (px, base_y, pz)
             obj.rotation = (0.0, rng.uniform(0.0, 360.0), 0.0)
             obj.scale = (s, sy, s)
             obj.color = (
-                rng.uniform(0.25, 0.95),
-                rng.uniform(0.25, 0.95),
-                rng.uniform(0.25, 0.95),
+                rng.uniform(0.28, 0.95),
+                rng.uniform(0.28, 0.95),
+                rng.uniform(0.28, 0.95),
             )
             obj.texture_path = rng.choice(textures)
 
         self.light_pos = (
             rng.uniform(-4.5, 4.5),
-            rng.uniform(4.0, 8.0),
+            rng.uniform(4.2, 8.0),
             rng.uniform(2.0, 6.0),
         )
         self.light_color = (
-            rng.uniform(0.85, 1.0),
-            rng.uniform(0.85, 1.0),
-            rng.uniform(0.85, 1.0),
+            rng.uniform(0.88, 1.0),
+            rng.uniform(0.88, 1.0),
+            rng.uniform(0.88, 1.0),
         )
         self.background_color = (
-            rng.uniform(0.04, 0.18),
-            rng.uniform(0.05, 0.18),
-            rng.uniform(0.07, 0.22),
+            rng.uniform(0.08, 0.18),
+            rng.uniform(0.10, 0.20),
+            rng.uniform(0.13, 0.24),
             1.0,
         )
 
         if camera is not None and hasattr(camera, "look_at"):
-            radius = rng.uniform(4.2, 6.8)
-            azimuth = rng.uniform(math.radians(35.0), math.radians(145.0))
-            elevation = rng.uniform(1.2, 3.6)
+            radius = rng.uniform(4.2, 6.5)
+            azimuth = rng.uniform(math.radians(38.0), math.radians(142.0))
+            elevation = rng.uniform(1.35, 3.5)
             cam_x = radius * math.cos(azimuth)
             cam_z = radius * math.sin(azimuth)
             target = (
-                rng.uniform(-0.4, 0.4),
-                rng.uniform(0.2, 0.7),
-                rng.uniform(-0.8, 0.2),
+                rng.uniform(-0.35, 0.35),
+                rng.uniform(0.35, 0.85),
+                rng.uniform(-0.9, -0.1),
             )
             camera.look_at((cam_x, elevation, cam_z), target)
 
